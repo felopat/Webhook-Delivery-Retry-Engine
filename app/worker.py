@@ -13,7 +13,9 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import AsyncSessionLocal
+from app.logging_config import configure_logging
 from app.models import Delivery, DeliveryAttempt, Endpoint, WebhookEvent
+from app.security import Resolver, SSRFBlockedError, validate_outbound_url
 from app.signing import build_webhook_headers, serialize_payload
 
 logger = logging.getLogger(__name__)
@@ -125,7 +127,21 @@ async def _dispatch_delivery(
     item: ClaimedDelivery,
     http_client: httpx.AsyncClient,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    url_resolver: Resolver | None = None,
 ) -> DispatchResult:
+    try:
+        validate_outbound_url(item.endpoint_url, resolver=url_resolver)
+    except SSRFBlockedError as exc:
+        error_text = f"SSRF blocked: {exc}"
+        return DispatchResult(
+            delivery_id=item.delivery_id,
+            attempt_number=item.attempt_number,
+            http_status=None,
+            latency_ms=0,
+            error_message=error_text[:ERROR_MESSAGE_MAX_LENGTH],
+            final_status="dead",
+        )
+
     raw_body = serialize_payload(item.payload)
     headers = build_webhook_headers(
         delivery_id=item.delivery_id,
@@ -143,6 +159,7 @@ async def _dispatch_delivery(
             content=raw_body,
             headers=headers,
             timeout=DEFAULT_TIMEOUT,
+            follow_redirects=False,
         )
         latency_ms = int((time.perf_counter() - start) * 1000)
         http_status = response.status_code
@@ -227,14 +244,31 @@ async def process_due_deliveries(
     http_client: httpx.AsyncClient,
     batch_size: int = 10,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    url_resolver: Resolver | None = None,
 ) -> int:
     claimed = await _claim_due_deliveries(session_factory, batch_size=batch_size)
     if not claimed:
         return 0
 
     for item in claimed:
-        result = await _dispatch_delivery(item, http_client, max_attempts=max_attempts)
+        result = await _dispatch_delivery(
+            item,
+            http_client,
+            max_attempts=max_attempts,
+            url_resolver=url_resolver,
+        )
         await _record_result(session_factory, result)
+        logger.info(
+            "delivery_finished",
+            extra={
+                "event": "delivery_finished",
+                "delivery_id": str(result.delivery_id),
+                "attempt_number": result.attempt_number,
+                "status": result.final_status,
+                "http_status": result.http_status,
+                "latency_ms": result.latency_ms,
+            },
+        )
 
     return len(claimed)
 
@@ -244,7 +278,10 @@ async def run_worker(
     batch_size: int = 10,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> None:
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as http_client:
+    async with httpx.AsyncClient(
+        timeout=DEFAULT_TIMEOUT,
+        follow_redirects=False,
+    ) as http_client:
         logger.info("Webhook delivery worker started (poll_interval=%.2fs)", poll_interval)
         while True:
             processed = await process_due_deliveries(
@@ -258,7 +295,7 @@ async def run_worker(
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
     try:
         asyncio.run(run_worker())
     except KeyboardInterrupt:

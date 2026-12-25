@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 
 from app.db import get_db
 from app.models import Delivery, Endpoint, WebhookEvent
+from app.security import Resolver, SSRFBlockedError, get_url_resolver, validate_outbound_url
 from app.schemas import (
     DeliveryRead,
     DeliveryStatus,
@@ -41,7 +42,16 @@ async def health() -> dict[str, str]:
 async def create_endpoint(
     payload: EndpointCreate,
     db: AsyncSession = Depends(get_db),
+    url_resolver: Resolver = Depends(get_url_resolver),
 ) -> Endpoint:
+    try:
+        validate_outbound_url(str(payload.url), resolver=url_resolver)
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
     endpoint = Endpoint(
         url=str(payload.url),
         description=payload.description,
@@ -92,6 +102,7 @@ async def update_endpoint(
     endpoint_id: UUID,
     payload: EndpointUpdate,
     db: AsyncSession = Depends(get_db),
+    url_resolver: Resolver = Depends(get_url_resolver),
 ) -> Endpoint:
     endpoint = await db.get(Endpoint, endpoint_id)
     if endpoint is None:
@@ -99,7 +110,15 @@ async def update_endpoint(
 
     update_data = payload.model_dump(exclude_unset=True)
     if "url" in update_data and update_data["url"] is not None:
-        update_data["url"] = str(update_data["url"])
+        validated_url = str(update_data["url"])
+        try:
+            validate_outbound_url(validated_url, resolver=url_resolver)
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        update_data["url"] = validated_url
 
     for field, value in update_data.items():
         setattr(endpoint, field, value)
