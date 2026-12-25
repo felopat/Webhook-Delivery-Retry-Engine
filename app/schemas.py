@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 
-DeliveryStatus = Literal["pending", "delivered", "failed"]
+DeliveryStatus = Literal["pending", "processing", "delivered", "failed", "dead"]
 
 
 class EndpointCreate(BaseModel):
@@ -30,6 +30,10 @@ class EndpointRead(BaseModel):
     updated_at: datetime
 
 
+class EndpointCreatedRead(EndpointRead):
+    signing_secret: str
+
+
 class DeliveryRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -38,6 +42,7 @@ class DeliveryRead(BaseModel):
     endpoint_id: UUID
     status: DeliveryStatus
     attempt_count: int
+    next_attempt_at: datetime
     created_at: datetime
     updated_at: datetime
 

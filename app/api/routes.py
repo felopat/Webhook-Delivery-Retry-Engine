@@ -1,5 +1,6 @@
 import hashlib
 import json
+import secrets
 from typing import Any
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from app.schemas import (
     DeliveryRead,
     DeliveryStatus,
     EndpointCreate,
+    EndpointCreatedRead,
     EndpointRead,
     EndpointUpdate,
     EventCreate,
@@ -32,7 +34,7 @@ async def health() -> dict[str, str]:
 
 @router.post(
     "/endpoints",
-    response_model=EndpointRead,
+    response_model=EndpointCreatedRead,
     status_code=status.HTTP_201_CREATED,
     tags=["endpoints"],
 )
@@ -43,6 +45,7 @@ async def create_endpoint(
     endpoint = Endpoint(
         url=str(payload.url),
         description=payload.description,
+        signing_secret=f"whsec_{secrets.token_hex(32)}",
         is_active=payload.is_active,
     )
     db.add(endpoint)

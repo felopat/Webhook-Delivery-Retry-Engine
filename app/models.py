@@ -31,6 +31,7 @@ class Endpoint(Base):
     )
     url: Mapped[str] = mapped_column(String(2048), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    signing_secret: Mapped[str] = mapped_column(Text, nullable=False)
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -88,7 +89,7 @@ class Delivery(Base):
     __tablename__ = "deliveries"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'delivered', 'failed')",
+            "status IN ('pending', 'processing', 'delivered', 'failed', 'dead')",
             name="valid_status",
         ),
         UniqueConstraint("event_id", "endpoint_id", name="uq_deliveries_event_endpoint"),
@@ -125,6 +126,11 @@ class Delivery(Base):
         default=0,
         server_default=text("0"),
     )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -139,3 +145,42 @@ class Delivery(Base):
 
     event: Mapped["WebhookEvent"] = relationship(back_populates="deliveries")
     endpoint: Mapped["Endpoint"] = relationship(back_populates="deliveries")
+    attempts: Mapped[list["DeliveryAttempt"]] = relationship(
+        back_populates="delivery",
+        cascade="all, delete-orphan",
+    )
+
+
+class DeliveryAttempt(Base):
+    __tablename__ = "delivery_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "delivery_id",
+            "attempt_number",
+            name="uq_delivery_attempts_delivery_attempt",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    delivery_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("deliveries.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    delivery: Mapped["Delivery"] = relationship(back_populates="attempts")

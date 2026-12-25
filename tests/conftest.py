@@ -24,14 +24,20 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
 
     async with session_factory() as session:
         await session.execute(
-            text("TRUNCATE TABLE deliveries, webhook_events, endpoints RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE TABLE delivery_attempts, deliveries, webhook_events, endpoints "
+                "RESTART IDENTITY CASCADE"
+            )
         )
         await session.commit()
         yield session
 
     async with session_factory() as cleanup_session:
         await cleanup_session.execute(
-            text("TRUNCATE TABLE deliveries, webhook_events, endpoints RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE TABLE delivery_attempts, deliveries, webhook_events, endpoints "
+                "RESTART IDENTITY CASCADE"
+            )
         )
         await cleanup_session.commit()
 
