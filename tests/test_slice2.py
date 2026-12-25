@@ -145,7 +145,7 @@ async def test_worker_handles_timeout_cleanly(
     delivery = (
         await db_session.execute(select(Delivery).where(Delivery.id == UUID(delivery_id)))
     ).scalar_one()
-    assert delivery.status == "dead"
+    assert delivery.status == "pending"
     assert delivery.attempt_count == 1
 
     attempts = (
@@ -187,7 +187,7 @@ async def test_worker_handles_non_2xx_response(
     delivery = (
         await db_session.execute(select(Delivery).where(Delivery.id == UUID(delivery_id)))
     ).scalar_one()
-    assert delivery.status == "dead"
+    assert delivery.status == "pending"
     assert delivery.status != "processing"
     assert delivery.attempt_count == 1
 

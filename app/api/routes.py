@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -297,3 +297,40 @@ async def get_delivery(
     if delivery is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery not found")
     return delivery
+
+
+@router.post(
+    "/deliveries/{delivery_id}/replay",
+    response_model=DeliveryRead,
+    tags=["deliveries"],
+)
+async def replay_delivery(
+    delivery_id: UUID,
+    db: AsyncSession = Depends(get_db),
+) -> Delivery:
+    stmt = (
+        update(Delivery)
+        .where(Delivery.id == delivery_id, Delivery.status == "dead")
+        .values(
+            status="pending",
+            attempt_count=0,
+            next_attempt_at=func.now(),
+            updated_at=func.now(),
+        )
+        .returning(Delivery)
+    )
+    updated = (await db.execute(stmt)).scalar_one_or_none()
+    if updated is not None:
+        await db.commit()
+        return updated
+
+    existing = await db.get(Delivery, delivery_id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Delivery not found",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Only dead deliveries can be replayed",
+    )

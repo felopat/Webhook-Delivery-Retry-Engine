@@ -1,7 +1,10 @@
 import asyncio
 import logging
+import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -16,8 +19,24 @@ from app.signing import build_webhook_headers, serialize_payload
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
+DEFAULT_MAX_ATTEMPTS = 5
+MAX_BACKOFF_SECONDS = 300
 ERROR_MESSAGE_MAX_LENGTH = 1024
 POLL_INTERVAL_SECONDS = 1.0
+
+
+def compute_next_attempt_at(
+    attempt_number: int,
+    now: datetime,
+    rng: Callable[[float, float], float] = random.uniform,
+) -> datetime:
+    base_delay = min(MAX_BACKOFF_SECONDS, 2**attempt_number)
+    jitter = rng(0.0, float(base_delay))
+    return now + timedelta(seconds=jitter)
+
+
+def is_retryable_status(http_status: int | None) -> bool:
+    return http_status is None or http_status >= 500 or http_status in (408, 429)
 
 
 @dataclass(frozen=True)
@@ -38,6 +57,7 @@ class DispatchResult:
     latency_ms: int
     error_message: str | None
     final_status: str
+    next_attempt_at: datetime | None = None
 
 
 async def _claim_due_deliveries(
@@ -104,6 +124,7 @@ async def _claim_due_deliveries(
 async def _dispatch_delivery(
     item: ClaimedDelivery,
     http_client: httpx.AsyncClient,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> DispatchResult:
     raw_body = serialize_payload(item.payload)
     headers = build_webhook_headers(
@@ -114,6 +135,8 @@ async def _dispatch_delivery(
     )
 
     start = time.perf_counter()
+    http_status: int | None = None
+    error_message: str | None = None
     try:
         response = await http_client.post(
             item.endpoint_url,
@@ -122,35 +145,42 @@ async def _dispatch_delivery(
             timeout=DEFAULT_TIMEOUT,
         )
         latency_ms = int((time.perf_counter() - start) * 1000)
+        http_status = response.status_code
         if 200 <= response.status_code < 300:
             return DispatchResult(
                 delivery_id=item.delivery_id,
                 attempt_number=item.attempt_number,
-                http_status=response.status_code,
+                http_status=http_status,
                 latency_ms=latency_ms,
                 error_message=None,
                 final_status="delivered",
             )
         error_text = f"HTTP {response.status_code}: {response.text}".strip()
-        return DispatchResult(
-            delivery_id=item.delivery_id,
-            attempt_number=item.attempt_number,
-            http_status=response.status_code,
-            latency_ms=latency_ms,
-            error_message=error_text[:ERROR_MESSAGE_MAX_LENGTH],
-            final_status="dead",
-        )
+        error_message = error_text[:ERROR_MESSAGE_MAX_LENGTH]
     except httpx.HTTPError as exc:
         latency_ms = int((time.perf_counter() - start) * 1000)
         error_text = str(exc) or exc.__class__.__name__
+        error_message = error_text[:ERROR_MESSAGE_MAX_LENGTH]
+
+    if is_retryable_status(http_status) and item.attempt_number < max_attempts:
         return DispatchResult(
             delivery_id=item.delivery_id,
             attempt_number=item.attempt_number,
-            http_status=None,
+            http_status=http_status,
             latency_ms=latency_ms,
-            error_message=error_text[:ERROR_MESSAGE_MAX_LENGTH],
-            final_status="dead",
+            error_message=error_message,
+            final_status="pending",
+            next_attempt_at=compute_next_attempt_at(item.attempt_number, datetime.now(UTC)),
         )
+
+    return DispatchResult(
+        delivery_id=item.delivery_id,
+        attempt_number=item.attempt_number,
+        http_status=http_status,
+        latency_ms=latency_ms,
+        error_message=error_message,
+        final_status="dead",
+    )
 
 
 async def _record_result(
@@ -158,19 +188,36 @@ async def _record_result(
     result: DispatchResult,
 ) -> None:
     async with session_factory() as session:
+        # Preserve attempt history across DLQ replays where attempt_count resets to 0.
+        last_attempt = (
+            await session.execute(
+                select(func.max(DeliveryAttempt.attempt_number)).where(
+                    DeliveryAttempt.delivery_id == result.delivery_id
+                )
+            )
+        ).scalar_one_or_none()
+        next_attempt_number = (last_attempt or 0) + 1
+
         session.add(
             DeliveryAttempt(
                 delivery_id=result.delivery_id,
-                attempt_number=result.attempt_number,
+                attempt_number=next_attempt_number,
                 http_status=result.http_status,
                 latency_ms=result.latency_ms,
                 error_message=result.error_message,
             )
         )
+        update_values: dict[str, Any] = {
+            "status": result.final_status,
+            "updated_at": func.now(),
+        }
+        if result.next_attempt_at is not None:
+            update_values["next_attempt_at"] = result.next_attempt_at
+
         await session.execute(
             update(Delivery)
             .where(Delivery.id == result.delivery_id)
-            .values(status=result.final_status, updated_at=func.now())
+            .values(**update_values)
         )
         await session.commit()
 
@@ -179,19 +226,24 @@ async def process_due_deliveries(
     session_factory: async_sessionmaker[AsyncSession],
     http_client: httpx.AsyncClient,
     batch_size: int = 10,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> int:
     claimed = await _claim_due_deliveries(session_factory, batch_size=batch_size)
     if not claimed:
         return 0
 
     for item in claimed:
-        result = await _dispatch_delivery(item, http_client)
+        result = await _dispatch_delivery(item, http_client, max_attempts=max_attempts)
         await _record_result(session_factory, result)
 
     return len(claimed)
 
 
-async def run_worker(poll_interval: float = POLL_INTERVAL_SECONDS, batch_size: int = 10) -> None:
+async def run_worker(
+    poll_interval: float = POLL_INTERVAL_SECONDS,
+    batch_size: int = 10,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> None:
     async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as http_client:
         logger.info("Webhook delivery worker started (poll_interval=%.2fs)", poll_interval)
         while True:
@@ -199,6 +251,7 @@ async def run_worker(poll_interval: float = POLL_INTERVAL_SECONDS, batch_size: i
                 AsyncSessionLocal,
                 http_client,
                 batch_size=batch_size,
+                max_attempts=max_attempts,
             )
             if processed == 0:
                 await asyncio.sleep(poll_interval)
